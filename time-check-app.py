@@ -17,7 +17,7 @@ CHANNEL_USER_MAP_RAW = os.getenv("CHANNEL_USER_MAP", "")
 CHANNEL_USER_MAP = {}
 for pair in CHANNEL_USER_MAP_RAW.split(","):
     if ":" in pair:
-        channel, user = pair.split(":", 1)  # split 1번만 (안전)
+        channel, user = pair.split(":", 1)
         CHANNEL_USER_MAP[channel.strip()] = user.strip()
 
 if not SLACK_BOT_TOKEN or not SLACK_APP_TOKEN or not CHANNEL_USER_MAP:
@@ -71,6 +71,31 @@ def get_user_for_channel(channel: str):
     return CHANNEL_USER_MAP.get(channel)
 
 
+def get_message_author_and_link(client, channel: str, ts: str):
+    try:
+        history_resp = client.conversations_history(
+            channel=channel,
+            latest=ts,
+            inclusive=True,
+            limit=1,
+        )
+        messages = history_resp.get("messages", [])
+        user_id = None
+
+        if messages:
+            user_id = messages[0].get("user")
+
+        permalink_resp = client.chat_getPermalink(channel=channel, message_ts=ts)
+        permalink = permalink_resp.get("permalink")
+
+        author = f"<@{user_id}>" if user_id else "알 수 없음"
+        return author, permalink
+
+    except Exception as e:
+        app.logger.exception(f"get_message_author_and_link error | channel={channel}, ts={ts}, error={e}")
+        return "알 수 없음", None
+
+
 def timeout_check(channel: str, parent_ts: str):
     parent_key = f"{channel}:{parent_ts}"
 
@@ -87,7 +112,13 @@ def timeout_check(channel: str, parent_ts: str):
 
         user_id = get_user_for_channel(channel)
         if user_id:
-            send_dm(app.client, user_id, f"[TIMEOUT] 채널:{channel} 응답 없음")
+            author, permalink = get_message_author_and_link(app.client, channel, parent_ts)
+            dm_text = (
+                "[TIMEOUT] 자리비움 시간초과 이슈\n"
+                f"작성자: {author}\n"
+                f"링크: {permalink or '링크 조회 실패'}"
+            )
+            send_dm(app.client, user_id, dm_text)
 
     except Exception as e:
         app.logger.exception(f"timeout_check error: {e}")
@@ -175,7 +206,13 @@ def handle_message_events(body, event, client, logger):
         if reply_count >= 2:
             set_single_reaction(client, channel, thread_ts, "grey_question")
             if user_id:
-                send_dm(client, user_id, f"[ALERT] 댓글 초과 발생 채널:{channel}")
+                author, permalink = get_message_author_and_link(client, channel, thread_ts)
+                dm_text = (
+                    "[ALERT] 자리비움 댓글초과 이슈\n"
+                    f"작성자: {author}\n"
+                    f"링크: {permalink or '링크 조회 실패'}"
+                )
+                send_dm(client, user_id, dm_text)
             logger.info(f"[QUESTION] {parent_key}")
 
         elif reply_count == 1:
