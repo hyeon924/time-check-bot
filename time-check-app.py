@@ -1,6 +1,5 @@
 import os
 import threading
-from decimal import Decimal
 from dotenv import load_dotenv
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
@@ -10,18 +9,22 @@ load_dotenv()
 
 SLACK_BOT_TOKEN = os.getenv("SLACK_BOT_TOKEN")
 SLACK_APP_TOKEN = os.getenv("SLACK_APP_TOKEN")
-TARGET_CHANNEL_ID = os.getenv("TARGET_CHANNEL_ID")
-ALERT_USER_ID = os.getenv("ALERT_USER_ID")
 THRESHOLD_MINUTES = int(os.getenv("THRESHOLD_MINUTES", "10"))
 
-if not SLACK_BOT_TOKEN or not SLACK_APP_TOKEN or not TARGET_CHANNEL_ID or not ALERT_USER_ID:
-    raise ValueError(
-        "환경변수 확인 필요: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, TARGET_CHANNEL_ID, ALERT_USER_ID"
-    )
+# 채널:유저 매핑 파싱
+CHANNEL_USER_MAP_RAW = os.getenv("CHANNEL_USER_MAP", "")
+
+CHANNEL_USER_MAP = {}
+for pair in CHANNEL_USER_MAP_RAW.split(","):
+    if ":" in pair:
+        channel, user = pair.split(":", 1)  # split 1번만 (안전)
+        CHANNEL_USER_MAP[channel.strip()] = user.strip()
+
+if not SLACK_BOT_TOKEN or not SLACK_APP_TOKEN or not CHANNEL_USER_MAP:
+    raise ValueError("환경변수 확인 필요: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, CHANNEL_USER_MAP")
 
 app = App(token=SLACK_BOT_TOKEN)
 
-# parent_key = f"{channel}:{parent_ts}"
 message_states = {}
 state_lock = threading.Lock()
 
@@ -36,9 +39,7 @@ def safe_add_reaction(client, channel: str, ts: str, emoji_name: str):
     try:
         client.reactions_add(channel=channel, timestamp=ts, name=emoji_name)
     except SlackApiError as e:
-        error_code = e.response.get("error")
-        # 이미 있으면 무시
-        if error_code != "already_reacted":
+        if e.response.get("error") != "already_reacted":
             raise
 
 
@@ -46,26 +47,28 @@ def safe_remove_reaction(client, channel: str, ts: str, emoji_name: str):
     try:
         client.reactions_remove(channel=channel, timestamp=ts, name=emoji_name)
     except SlackApiError as e:
-        error_code = e.response.get("error")
-        # 없으면 무시
-        if error_code not in ("no_reaction", "message_not_found", "not_reactable"):
+        if e.response.get("error") not in ("no_reaction", "message_not_found", "not_reactable"):
             raise
 
 
 def set_single_reaction(client, channel: str, ts: str, emoji_name: str):
-    # 우리가 관리하는 이모지만 정리
     for name in ("white_check_mark", "x", "grey_question"):
         if name != emoji_name:
             safe_remove_reaction(client, channel, ts, name)
-
     safe_add_reaction(client, channel, ts, emoji_name)
 
 
 def send_dm(client, user_id: str, text: str):
-    # conversations.open 으로 DM 채널 열고 chat.postMessage 전송
-    resp = client.conversations_open(users=user_id)
-    dm_channel_id = resp["channel"]["id"]
-    client.chat_postMessage(channel=dm_channel_id, text=text)
+    try:
+        resp = client.conversations_open(users=user_id)
+        dm_channel_id = resp["channel"]["id"]
+        client.chat_postMessage(channel=dm_channel_id, text=text)
+    except Exception as e:
+        app.logger.exception(f"send_dm error | user_id={user_id}, error={e}")
+
+
+def get_user_for_channel(channel: str):
+    return CHANNEL_USER_MAP.get(channel)
 
 
 def timeout_check(channel: str, parent_ts: str):
@@ -73,27 +76,29 @@ def timeout_check(channel: str, parent_ts: str):
 
     with state_lock:
         state = message_states.get(parent_key)
-        if not state:
+        if not state or state["final_status"] is not None:
             return
 
-        # 이미 최종 처리된 상태면 종료
-        if state["final_status"] is not None:
-            return
-
-        # 10분 내 댓글이 0개면 x + DM
         if state["reply_count"] == 0:
             state["final_status"] = "timeout_x"
 
-    # Slack API 호출은 lock 밖에서
     try:
         set_single_reaction(app.client, channel, parent_ts, "x")
-        send_dm(app.client, ALERT_USER_ID, "자리비움 시간초과 이슈")
+
+        user_id = get_user_for_channel(channel)
+        if user_id:
+            send_dm(app.client, user_id, f"[TIMEOUT] 채널:{channel} 응답 없음")
+
     except Exception as e:
         app.logger.exception(f"timeout_check error: {e}")
 
 
 def start_timer(channel: str, parent_ts: str):
-    timer = threading.Timer(THRESHOLD_MINUTES * 60, timeout_check, args=(channel, parent_ts))
+    timer = threading.Timer(
+        THRESHOLD_MINUTES * 60,
+        timeout_check,
+        args=(channel, parent_ts),
+    )
     timer.daemon = True
     timer.start()
     return timer
@@ -110,15 +115,15 @@ def handle_message_events(body, event, client, logger):
         if not channel or not ts:
             return
 
-        # 대상 채널만
-        if channel != TARGET_CHANNEL_ID:
+        # 등록된 채널만 처리
+        if channel not in CHANNEL_USER_MAP:
             return
 
-        # 봇/시스템 메시지 제외
+        # 봇 메시지 제외
         if subtype is not None or bot_id is not None:
             return
 
-        # 1) 원본 메시지 등록 -> 타이머 시작
+        # 원본 메시지
         if not is_thread_reply(event):
             parent_key = f"{channel}:{ts}"
 
@@ -132,53 +137,50 @@ def handle_message_events(body, event, client, logger):
                     "parent_ts": ts,
                     "reply_count": 0,
                     "timer": timer,
-                    "final_status": None,   # None | ontime_check | timeout_x | multi_reply_question
+                    "final_status": None,
                 }
 
-            logger.info(f"tracked parent message | {parent_key}")
+            logger.info(f"[TRACK] {parent_key}")
             return
 
-        # 2) 스레드 댓글 처리
+        # 댓글 처리
         thread_ts = event.get("thread_ts")
         parent_key = f"{channel}:{thread_ts}"
 
         with state_lock:
             state = message_states.get(parent_key)
             if not state:
-                # 봇 실행 전에 있었던 메시지/재시작 후 상태유실 케이스는 무시
                 return
 
             state["reply_count"] += 1
             reply_count = state["reply_count"]
             final_status = state["final_status"]
 
-            # 이미 최종이 question이면 더 볼 필요 없음
             if final_status == "multi_reply_question":
                 return
 
-            # 댓글 2개 이상이면 question + DM
             if reply_count >= 2:
                 state["final_status"] = "multi_reply_question"
-                timer = state.get("timer")
-                if timer:
-                    timer.cancel()
-            # 첫 댓글이면 아직 x/question 아닌 경우 check
+                if state["timer"]:
+                    state["timer"].cancel()
             elif reply_count == 1 and final_status is None:
                 state["final_status"] = "ontime_check"
-                timer = state.get("timer")
-                if timer:
-                    timer.cancel()
+                if state["timer"]:
+                    state["timer"].cancel()
             else:
                 return
 
-        # Slack API 호출은 lock 밖에서
+        user_id = get_user_for_channel(channel)
+
         if reply_count >= 2:
             set_single_reaction(client, channel, thread_ts, "grey_question")
-            send_dm(client, ALERT_USER_ID, "자리비움 댓글초과 이슈")
-            logger.info(f"question reaction added | {parent_key}")
+            if user_id:
+                send_dm(client, user_id, f"[ALERT] 댓글 초과 발생 채널:{channel}")
+            logger.info(f"[QUESTION] {parent_key}")
+
         elif reply_count == 1:
             set_single_reaction(client, channel, thread_ts, "white_check_mark")
-            logger.info(f"check reaction added | {parent_key}")
+            logger.info(f"[CHECK] {parent_key}")
 
     except Exception as e:
         logger.exception(f"handle_message_events error: {e}")
